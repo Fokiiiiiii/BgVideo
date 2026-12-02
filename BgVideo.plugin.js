@@ -3,7 +3,7 @@
  * @author Fokiiiiiii
  * @authorLink https://github.com/Fokiiiiiii
  * @description Plays a looping video, image, or YouTube embed behind the Discord interface.
- * @version 1.3.6
+ * @version 1.3.7
  * @source https://github.com/Fokiiiiiii/BgVideo
  * @updateUrl https://raw.githubusercontent.com/Fokiiiiiii/BgVideo/main/BgVideo.plugin.js
  */
@@ -436,7 +436,7 @@ module.exports = class BgVideo {
   clearMediaCache() {
     this._cacheRevision++;
     const fs = require("fs");
-    for (const name of ["source.json", "media.bin"]) {
+    for (const name of ["source.json", "media.bin", "source.json.tmp", "media.bin.tmp"]) {
       const file = this.mediaCachePath(name);
       if (fs.existsSync(file)) fs.unlinkSync(file);
     }
@@ -446,16 +446,29 @@ module.exports = class BgVideo {
 
   async loadMedia(source, signal) {
     const fs = require("fs");
+    const fsp = fs.promises;
+    const statFile = (file) => (fsp ? fsp.stat(file) : fs.statSync(file));
+    // BetterDiscord's fs defaults to UTF-8; null preserves the binary bytes.
+    const readFileBin = (file) => (fsp ? fsp.readFile(file, null) : fs.readFileSync(file, null));
+    const readFileText = (file) => (fsp ? fsp.readFile(file, "utf8") : fs.readFileSync(file, "utf8"));
+    const unlinkQuietly = async (file) => {
+      try {
+        if (fsp) await fsp.unlink(file);
+        else if (fs.existsSync(file)) fs.unlinkSync(file);
+      } catch {}
+    };
     const cacheRevision = this._cacheRevision;
+
     if (source.path) {
-      const stat = fs.statSync(source.path);
+      const stat = await statFile(source.path);
+      if (signal.aborted) return { url: source.url };
       if (!stat.isFile() || !stat.size) throw new Error(this.t("localError"));
       if (stat.size > MAX_MEDIA_BYTES) throw new Error(this.t("fileTooLarge"));
       const key = source.path + ":" + stat.size + ":" + stat.mtimeMs;
       if (this.settings.cacheMedia && this._mediaBlob?.key === key) return this._mediaBlob;
       this.releaseMediaBlob();
-      // BetterDiscord's fs defaults to UTF-8; null preserves the binary bytes.
-      const bytes = fs.readFileSync(source.path, null);
+      const bytes = await readFileBin(source.path);
+      if (signal.aborted) return { url: source.url };
       if (!ArrayBuffer.isView(bytes) || bytes.byteLength !== stat.size) throw new Error(this.t("localError"));
       return { key, blob: new Blob([bytes], { type: source.mime }) };
     }
@@ -464,16 +477,22 @@ module.exports = class BgVideo {
     this.releaseMediaBlob();
     if (!this.settings.cacheMedia) return { url: source.url };
 
-    try {
-      const metadata = JSON.parse(fs.readFileSync(this.mediaCachePath("source.json"), "utf8"));
-      const stat = fs.statSync(this.mediaCachePath("media.bin"));
-      if (metadata.url === source.url && stat.size === metadata.size && stat.size > 0 && stat.size <= MAX_MEDIA_BYTES) {
-        const bytes = fs.readFileSync(this.mediaCachePath("media.bin"), null);
-        if (ArrayBuffer.isView(bytes) && bytes.byteLength === stat.size) {
-          return { key: source.url, blob: new Blob([bytes], { type: source.mime }) };
+    const sourcePath = this.mediaCachePath("source.json");
+    const mediaPath = this.mediaCachePath("media.bin");
+    if (fs.existsSync(sourcePath) && fs.existsSync(mediaPath)) {
+      try {
+        const metadata = JSON.parse(await readFileText(sourcePath));
+        const stat = await statFile(mediaPath);
+        if (signal.aborted) return { url: source.url };
+        if (metadata && metadata.url === source.url && stat.size === metadata.size && stat.size > 0 && stat.size <= MAX_MEDIA_BYTES) {
+          const bytes = await readFileBin(mediaPath);
+          if (signal.aborted) return { url: source.url };
+          if (ArrayBuffer.isView(bytes) && bytes.byteLength === stat.size) {
+            return { key: source.url, blob: new Blob([bytes], { type: source.mime }) };
+          }
         }
-      }
-    } catch (error) { this.log("No usable disk cache", error); }
+      } catch (error) { this.log("No usable disk cache", error); }
+    }
 
     const download = new AbortController();
     const abortDownload = () => download.abort();
@@ -505,16 +524,41 @@ module.exports = class BgVideo {
       } finally { reader.releaseLock(); }
       if (signal.aborted || !size) return { url: source.url };
       const blob = new Blob(chunks, { type: source.mime });
-      const bytes = new Uint8Array(await blob.arrayBuffer());
-      if (signal.aborted) return { url: source.url };
       if (!this.settings.cacheMedia || cacheRevision !== this._cacheRevision) return { key: null, blob };
+      const tmpMedia = this.mediaCachePath("media.bin.tmp");
+      const tmpSource = this.mediaCachePath("source.json.tmp");
       try {
-        fs.mkdirSync(this.mediaCachePath(""), { recursive: true });
-        // Invalidate metadata before replacing bytes so interrupted writes cannot hit an old URL.
-        fs.writeFileSync(this.mediaCachePath("source.json"), "null");
-        fs.writeFileSync(this.mediaCachePath("media.bin"), bytes);
-        fs.writeFileSync(this.mediaCachePath("source.json"), JSON.stringify({ url: source.url, size }));
-      } catch (error) { this.log("Could not save disk cache", error); }
+        if (fsp) {
+          await fsp.mkdir(this.mediaCachePath(""), { recursive: true });
+          const handle = await fsp.open(tmpMedia, "w");
+          try {
+            for (const chunk of chunks) {
+              if (signal.aborted || cacheRevision !== this._cacheRevision) break;
+              await handle.write(chunk);
+            }
+          } finally {
+            await handle.close();
+          }
+          if (signal.aborted || !this.settings.cacheMedia || cacheRevision !== this._cacheRevision) {
+            await unlinkQuietly(tmpMedia);
+            return signal.aborted ? { url: source.url } : { key: null, blob };
+          }
+          await fsp.writeFile(tmpSource, JSON.stringify({ url: source.url, size }));
+          await fsp.rename(tmpMedia, this.mediaCachePath("media.bin"));
+          await fsp.rename(tmpSource, this.mediaCachePath("source.json"));
+        } else {
+          const bytes = new Uint8Array(await blob.arrayBuffer());
+          if (signal.aborted) return { url: source.url };
+          fs.mkdirSync(this.mediaCachePath(""), { recursive: true });
+          fs.writeFileSync(this.mediaCachePath("source.json"), "null");
+          fs.writeFileSync(this.mediaCachePath("media.bin"), bytes);
+          fs.writeFileSync(this.mediaCachePath("source.json"), JSON.stringify({ url: source.url, size }));
+        }
+      } catch (error) {
+        await unlinkQuietly(tmpMedia);
+        await unlinkQuietly(tmpSource);
+        this.log("Could not save disk cache", error);
+      }
       return { key: source.url, blob };
     } catch (error) {
       this.log("Cache download failed; using direct media URL", error);
@@ -1032,7 +1076,7 @@ module.exports = class BgVideo {
         return;
       }
       this.recoverVideo(video, true);
-    }, this.settings.stallThresholdSeconds * 1000);
+    }, Math.min(30000, this.settings.stallThresholdSeconds * 1000 * this._recoveryAttempts));
   }
 
   applyPlaybackSettings() {
@@ -1070,7 +1114,7 @@ module.exports = class BgVideo {
       "[class^=scrollerInner_] > [class^=wrapper_]", "[class^=scrollerInner_] > [class^=wrapper_] > [class^=wrapper_]",
     ].join(",") + "):not([role=dialog], [role=dialog] *, .bd-modal-root, .bd-modal-root *)";
     return [
-      "#bgVideo-wrapper{position:fixed;inset:0;width:100vw;height:100vh;pointer-events:none!important;z-index:0!important;overflow:hidden;}",
+      "#bgVideo-wrapper{position:fixed;inset:0;width:100vw;height:100vh;pointer-events:none!important;z-index:0!important;overflow:hidden;contain:strict;isolation:isolate;}",
       "#bgVideo-media{position:absolute;inset:0;display:block;width:100%;height:100%;object-fit:" + settings.objectFit + ";object-position:" + settings.objectPosition + ";pointer-events:none!important;visibility:visible!important;}",
       "iframe#bgVideo-media{" + iframeCover + "}",
       "video#bgVideo-media::-webkit-media-controls,video#bgVideo-media::-webkit-media-controls-enclosure,video#bgVideo-media::-webkit-media-controls-panel,video#bgVideo-media::-webkit-media-controls-play-button,video#bgVideo-media::-webkit-media-controls-start-playback-button{display:none!important;opacity:0!important;pointer-events:none!important;-webkit-appearance:none!important;}",

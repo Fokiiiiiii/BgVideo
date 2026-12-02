@@ -686,3 +686,47 @@ test("system resume schedules a bounded check and disposes its native listener",
   plugin.stop();
   assert.equal(disposed, 1);
 });
+
+test("async cache writes atomically without leaving temp files and wrapper isolates layout", async (t) => {
+  const { plugin } = setup(t);
+  const source = plugin.resolveMediaSource("https://example.com/atomic.mp4");
+  const media = await plugin.loadMedia(source, new AbortController().signal);
+  assert.ok(media.blob);
+  assert.equal(fs.existsSync(plugin.mediaCachePath("media.bin")), true);
+  assert.equal(fs.existsSync(plugin.mediaCachePath("source.json")), true);
+  assert.equal(fs.existsSync(plugin.mediaCachePath("media.bin.tmp")), false);
+  assert.equal(fs.existsSync(plugin.mediaCachePath("source.json.tmp")), false);
+  const css = plugin.buildCss();
+  assert.ok(css.includes("contain:strict;isolation:isolate;"));
+});
+
+test("playback recovery applies progressive backoff capped at 30 seconds", (t) => {
+  const delays = [];
+  let nextTimer = 0;
+  const timers = new Map();
+  let video;
+  const { plugin } = setup(t, {
+    setTimeout(callback, delay) {
+      const id = ++nextTimer;
+      timers.set(id, callback);
+      delays.push(delay);
+      return id;
+    },
+    clearTimeout(id) { timers.delete(id); },
+    document: { documentElement: { lang: "en" }, getElementById() { return null; }, addEventListener() {}, removeEventListener() {}, createElement() { return video; } },
+  });
+  video = {
+    tagName: "VIDEO", currentTime: 5, paused: false, ended: false, autoplay: true, muted: true, loop: true,
+    style: {}, duration: 30, load() {}, pause() {}, addEventListener() {}, removeEventListener() {}, setAttribute() {}, removeAttribute() {},
+  };
+  plugin._started = true;
+  plugin._mediaNode = video;
+  plugin.settings.stallThresholdSeconds = 12;
+  plugin.shouldReduceMotion = () => false;
+  plugin.setStatus = () => {};
+  plugin.toast = () => {};
+  plugin.recoverVideo(video);
+  plugin.recoverVideo(video);
+  plugin.recoverVideo(video);
+  assert.deepEqual(delays, [12000, 24000, 30000]);
+});
