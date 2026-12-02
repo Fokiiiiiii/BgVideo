@@ -3,7 +3,7 @@
  * @author Fokiiiiiii
  * @authorLink https://github.com/Fokiiiiiii
  * @description Plays a looping video, image, or YouTube embed behind the Discord interface.
- * @version 1.3.5
+ * @version 1.3.6
  * @source https://github.com/Fokiiiiiii/BgVideo
  * @updateUrl https://raw.githubusercontent.com/Fokiiiiiii/BgVideo/main/BgVideo.plugin.js
  */
@@ -176,6 +176,10 @@ module.exports = class BgVideo {
     this._mediaSource = null;
     this._mediaBlob = null;
     this._loadController = null;
+    this._renderGeneration = 0;
+    this._startupToken = null;
+    this._startupTimer = null;
+    this._startupReadyHandler = null;
     this._cacheRevision = 0;
     this._renderSettings = null;
     this._cssText = "";
@@ -183,8 +187,15 @@ module.exports = class BgVideo {
     this._toastCooldowns = new Set();
     this._persistTimer = null;
     this._recoveryTimer = null;
+    this._playbackWatchdogNode = null;
+    this._recoveryTimerForce = false;
     this._recoveryAttempts = 0;
     this._recoveryWindowStartedAt = 0;
+    this._recoveryPosition = null;
+    this._recoveryRestoreVideo = null;
+    this._recoveryRestoreHandler = null;
+    this._recoveryReloading = false;
+    this._systemResumeDisposer = null;
     this._pausedForVisibility = false;
     this._motionHidden = false;
     this._visibilityHidden = false;
@@ -197,6 +208,7 @@ module.exports = class BgVideo {
     this._onMotionChange = null;
 
     this._onVisibilityOrFocus = this._onVisibilityOrFocus.bind(this);
+    this._onSystemResume = this.onSystemResume.bind(this);
     this.SourceEditor = () => this.renderSourceEditor();
   }
 
@@ -586,7 +598,8 @@ module.exports = class BgVideo {
   }
 
   applyVisibilityState() {
-    const hidden = !!document.hidden && this.settings.pauseWhenHidden;
+    const settings = this._renderSettings || this.settings;
+    const hidden = !!document.hidden && settings.pauseWhenHidden;
     const node = this._mediaNode;
     const wasHidden = this._visibilityHidden;
     const nodeChanged = node !== this._visibilityNode;
@@ -595,16 +608,22 @@ module.exports = class BgVideo {
     if (node?.tagName === "VIDEO") {
       if (hidden) {
         if (nodeChanged || !wasHidden) {
-          this._pausedForVisibility = !node.paused || node.autoplay;
+          this._pausedForVisibility = !!settings.youtubeAutoplay;
         }
         this.clearRecoveryTimer();
+        node.autoplay = false;
         try { node.pause(); } catch {}
-      } else if (
-        (this._pausedForVisibility || this._pausedForReducedMotion) &&
-        !this.shouldReduceMotion() &&
-        this.settings.youtubeAutoplay
-      ) {
-        this.resumeVideo(node);
+      } else {
+        node.autoplay = !!settings.youtubeAutoplay;
+        if (this._pausedForVisibility || this._pausedForReducedMotion) {
+          if (!this.shouldReduceMotion() && settings.youtubeAutoplay) {
+            if (settings.autoRecoverPlayback) {
+              this._playbackWatchdogNode = node;
+              this.scheduleVideoRecovery(node, true);
+            }
+            this.resumeVideo(node);
+          }
+        }
       }
     }
     this.syncNodeVisibility();
@@ -650,6 +669,13 @@ module.exports = class BgVideo {
   clearRecoveryTimer() {
     if (this._recoveryTimer) clearTimeout(this._recoveryTimer);
     this._recoveryTimer = null;
+    this._recoveryTimerForce = false;
+    this._recoveryReloading = false;
+    const video = this._recoveryRestoreVideo;
+    const handler = this._recoveryRestoreHandler;
+    if (video && handler) video.removeEventListener("loadedmetadata", handler);
+    this._recoveryRestoreVideo = null;
+    this._recoveryRestoreHandler = null;
   }
 
   destroyRenderer(keepBlob = false) {
@@ -658,6 +684,7 @@ module.exports = class BgVideo {
     this.clearRecoveryTimer();
     this._recoveryAttempts = 0;
     this._recoveryWindowStartedAt = 0;
+    this._recoveryPosition = null;
     this._pausedForVisibility = false;
     this._pausedForReducedMotion = false;
     this._motionHidden = false;
@@ -665,6 +692,7 @@ module.exports = class BgVideo {
     const node = this._mediaNode;
     this._mediaNode = null;
     this._mediaSource = null;
+    this._playbackWatchdogNode = null;
     if (node?.tagName === "VIDEO") {
       try { node.pause(); } catch {}
       node.removeAttribute("src");
@@ -687,6 +715,7 @@ module.exports = class BgVideo {
   }
 
   async updateMediaSource(options = {}) {
+    this._renderGeneration += 1;
     const settings = this.sanitizeSettings(options.settings || this.settings);
     const sourceUrl = settings.mediaUrl;
 
@@ -746,6 +775,10 @@ module.exports = class BgVideo {
     this.applyPlaybackSettings();
     this.applyReducedMotion();
     this.applyVisibilityState();
+    if (node.tagName === "VIDEO" && node.autoplay && !this._visibilityHidden && settings.autoRecoverPlayback) {
+      this._playbackWatchdogNode = node;
+      this.scheduleVideoRecovery(node, true);
+    }
     this._reassertNoControls();
 
     if (options.preview) this.setStatus("preview", this.mediaTypeLabel(source.type));
@@ -769,7 +802,7 @@ module.exports = class BgVideo {
   createVideoRenderer(src, settings) {
     const video = document.createElement("video");
     video.id = "bgVideo-media";
-    video.autoplay = !!settings.youtubeAutoplay;
+    video.autoplay = !!settings.youtubeAutoplay && !(document.hidden && settings.pauseWhenHidden);
     video.loop = !!settings.youtubeLoop;
     video.muted = !!settings.youtubeMuted;
     video.playsInline = true;
@@ -785,20 +818,27 @@ module.exports = class BgVideo {
 
     video.addEventListener("loadeddata", () => {
       if (video !== this._mediaNode) return;
-      this.clearRecoveryTimer();
+      if (!this._recoveryReloading && this._playbackWatchdogNode !== video) {
+        this.clearRecoveryTimer();
+        this._recoveryPosition = null;
+      }
       this.setStatus("ready", this.mediaTypeLabel("video"));
     });
     video.addEventListener("playing", () => {
       if (video !== this._mediaNode) return;
+      this._playbackWatchdogNode = null;
       this.clearRecoveryTimer();
-      this._recoveryAttempts = 0;
-      this._recoveryWindowStartedAt = 0;
+      this._recoveryPosition = null;
       this.setStatus("ready", this.mediaTypeLabel("video"));
+    });
+    video.addEventListener("ended", () => {
+      if (video === this._mediaNode) this.clearRecoveryTimer();
     });
     video.addEventListener("pause", () => {
       if (
         video !== this._mediaNode ||
         !video.autoplay ||
+        video.ended ||
         this._visibilityHidden ||
         this._pausedForVisibility ||
         this._pausedForReducedMotion ||
@@ -869,20 +909,50 @@ module.exports = class BgVideo {
     return iframe;
   }
 
+  hasVideoProgressed(video, previousTime) {
+    if (video.paused || !Number.isFinite(video.currentTime) || !Number.isFinite(previousTime)) return false;
+    if (video.currentTime > previousTime + 0.05) return true;
+    return !!video.loop &&
+      Number.isFinite(video.duration) &&
+      previousTime > video.duration - 1 &&
+      previousTime - video.currentTime > 0.5 &&
+      video.currentTime < 1;
+  }
+
   scheduleVideoRecovery(video, force = false) {
     if (
       !this.settings.autoRecoverPlayback ||
       this._visibilityHidden ||
       this.shouldReduceMotion() ||
       video !== this._mediaNode ||
+      !video.autoplay ||
+      video.ended ||
       (!force && video.paused)
     ) return;
     if (this._recoveryTimer) {
-      if (!force) return;
+      if (!force || this._recoveryTimerForce) return;
       clearTimeout(this._recoveryTimer);
+      this._recoveryTimer = null;
     }
+    const position = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    this._recoveryTimerForce = force;
     this._recoveryTimer = setTimeout(() => {
       this._recoveryTimer = null;
+      this._recoveryTimerForce = false;
+      if (
+        !this._started ||
+        !this.settings.autoRecoverPlayback ||
+        this._visibilityHidden ||
+        this.shouldReduceMotion() ||
+        video !== this._mediaNode ||
+        !video.autoplay ||
+        video.ended
+      ) return;
+      if (this.hasVideoProgressed(video, position)) {
+        this._recoveryPosition = null;
+        this._playbackWatchdogNode = null;
+        return;
+      }
       this.recoverVideo(video, force);
     }, this.settings.stallThresholdSeconds * 1000);
   }
@@ -893,30 +963,76 @@ module.exports = class BgVideo {
       this._visibilityHidden ||
       this.shouldReduceMotion() ||
       video !== this._mediaNode ||
+      !video.autoplay ||
+      video.ended ||
       (!force && video.paused)
     ) return;
     const now = Date.now();
     if (!this._recoveryWindowStartedAt || now - this._recoveryWindowStartedAt > 60000) {
       this._recoveryWindowStartedAt = now;
       this._recoveryAttempts = 0;
+      this._recoveryPosition = null;
     }
     if (this._recoveryAttempts >= 3) {
+      this.clearRecoveryTimer();
+      this._recoveryPosition = null;
+      this._playbackWatchdogNode = null;
       this.setStatus("error", this.t("recoveryFailed"));
       this.toast(this.t("recoveryFailed"), "error");
       return;
     }
 
+    if (!Number.isFinite(this._recoveryPosition)) {
+      this._recoveryPosition = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    }
+    const position = this._recoveryPosition;
+    this.clearRecoveryTimer();
+    this._recoveryReloading = true;
     this._recoveryAttempts += 1;
-    const position = Number.isFinite(video.currentTime) ? video.currentTime : 0;
     this.log("Recovering stalled video, attempt " + this._recoveryAttempts);
     if (video.autoplay && !this.shouldReduceMotion()) this._pausedForVisibility = true;
     const restore = () => {
-      if (video !== this._mediaNode || this._visibilityHidden || this.shouldReduceMotion()) return;
+      if (this._recoveryRestoreHandler !== restore) return;
+      this._recoveryRestoreVideo = null;
+      this._recoveryRestoreHandler = null;
+      if (
+        !this._started ||
+        video !== this._mediaNode ||
+        this._visibilityHidden ||
+        this.shouldReduceMotion() ||
+        !video.autoplay ||
+        video.ended
+      ) return;
       try { video.currentTime = position; } catch {}
       this.resumeVideo(video);
     };
+    this._recoveryRestoreVideo = video;
+    this._recoveryRestoreHandler = restore;
     video.addEventListener("loadedmetadata", restore, { once: true });
     try { video.load(); } catch {}
+    this._recoveryTimerForce = true;
+    this._recoveryTimer = setTimeout(() => {
+      this._recoveryTimer = null;
+      this._recoveryTimerForce = false;
+      if (
+        !this._started ||
+        video !== this._mediaNode ||
+        this._visibilityHidden ||
+        this.shouldReduceMotion() ||
+        !video.autoplay ||
+        video.ended
+      ) {
+        this.clearRecoveryTimer();
+        return;
+      }
+      if (this.hasVideoProgressed(video, position)) {
+        this.clearRecoveryTimer();
+        this._recoveryPosition = null;
+        this._playbackWatchdogNode = null;
+        return;
+      }
+      this.recoverVideo(video, true);
+    }, this.settings.stallThresholdSeconds * 1000);
   }
 
   applyPlaybackSettings() {
@@ -924,10 +1040,11 @@ module.exports = class BgVideo {
     const settings = this._renderSettings || this.settings;
     if (!node) return;
     if (node.tagName === "VIDEO") {
-      node.autoplay = !!settings.youtubeAutoplay;
+      const hidden = !!document.hidden && settings.pauseWhenHidden;
+      node.autoplay = !!settings.youtubeAutoplay && !hidden;
       node.loop = !!settings.youtubeLoop;
       node.muted = !!settings.youtubeMuted;
-      if (node.autoplay && !this.shouldReduceMotion() && !this._visibilityHidden) this.resumeVideo(node);
+      if (node.autoplay && !this.shouldReduceMotion() && !hidden && !this._visibilityHidden) this.resumeVideo(node);
     } else if (node.tagName === "IFRAME" && this._mediaSource?.type === "youtube") {
       const desired = this.createYouTubeRenderer(this._mediaSource, settings);
       if (node.src !== desired.src) node.src = desired.src;
@@ -1029,17 +1146,80 @@ module.exports = class BgVideo {
     if (wrapper) wrapper.style.pointerEvents = "none";
   }
 
+  subscribeSystemResume() {
+    const monitor = window.DiscordNative?.powerMonitor;
+    if (!monitor || typeof monitor.on !== "function") return;
+    try {
+      const dispose = monitor.on("resume", this._onSystemResume);
+      this._systemResumeDisposer = typeof dispose === "function" ? dispose : null;
+    } catch {}
+  }
+
+  onSystemResume() {
+    const video = this._mediaNode;
+    this.applyVisibilityState();
+    if (
+      !this._started ||
+      video !== this._mediaNode ||
+      video?.tagName !== "VIDEO" ||
+      !this.settings.autoRecoverPlayback ||
+      this._visibilityHidden ||
+      this.shouldReduceMotion() ||
+      !video.autoplay ||
+      video.ended
+    ) return;
+    this.scheduleVideoRecovery(video, true);
+  }
+
   start() {
     if (this._started) return;
     this._started = true;
     this.attachReducedMotionHandler();
     document.addEventListener("visibilitychange", this._onVisibilityOrFocus);
     window.addEventListener("focus", this._onVisibilityOrFocus);
-    this.updateMediaSource();
+    this.subscribeSystemResume();
+    const token = {};
+    this._startupToken = token;
+    const queuedGeneration = this._renderGeneration;
+    const launch = () => {
+      if (!this._started || token !== this._startupToken) return;
+      this._startupReadyHandler = null;
+      this._startupTimer = setTimeout(() => {
+        this._startupTimer = null;
+        if (!this._started || token !== this._startupToken || queuedGeneration !== this._renderGeneration || !document.body) return;
+        const render = this.updateMediaSource();
+        const generation = this._renderGeneration;
+        Promise.resolve(render).catch((error) => {
+          if (!this._started || token !== this._startupToken || generation !== this._renderGeneration) return;
+          this.destroyRenderer();
+          const wrapper = document.getElementById("bgVideo-wrapper");
+          if (wrapper?.getAttribute("data-bgv-owned") === "true") wrapper.remove();
+          BdApi.DOM.removeStyle(this.PLUGIN_NAME);
+          this._cssText = "";
+          this.setStatus("error", this.t("localError"));
+        });
+      }, 0);
+    };
+    if (document.body) launch();
+    else {
+      this._startupReadyHandler = launch;
+      document.addEventListener("DOMContentLoaded", launch, { once: true });
+    }
   }
 
   stop() {
     this._started = false;
+    this._startupToken = null;
+    if (this._startupTimer !== null) clearTimeout(this._startupTimer);
+    this._startupTimer = null;
+    if (this._startupReadyHandler) {
+      document.removeEventListener("DOMContentLoaded", this._startupReadyHandler);
+      this._startupReadyHandler = null;
+    }
+    if (this._systemResumeDisposer) {
+      try { this._systemResumeDisposer(); } catch {}
+      this._systemResumeDisposer = null;
+    }
     document.removeEventListener("visibilitychange", this._onVisibilityOrFocus);
     window.removeEventListener("focus", this._onVisibilityOrFocus);
     this.detachReducedMotionHandler();
